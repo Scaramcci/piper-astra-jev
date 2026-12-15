@@ -5,3 +5,10 @@ __pycache__/
 out/
 logs/
 .ipynb_checkpoints/
+.models/
+.env.*
+!.env.example
+calibration.local.json
+*.mp4
+*.bag
+piperx.local.json

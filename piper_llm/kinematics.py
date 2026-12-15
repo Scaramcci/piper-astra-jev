@@ -68,7 +68,11 @@ class Kinematics:
         spec = mujoco.MjSpec.from_file(str(find_mjcf(mjcf)))
         for key in list(spec.keys):
             spec.delete(key)
-        spec.body("link6").add_site(name="tool", pos=[0.0, 0.0, GRASP_OFFSET_M],
+        self._compile(spec, GRASP_OFFSET_M)
+
+    def _compile(self, spec, offset):
+        mujoco = self._mj
+        spec.body("link6").add_site(name="tool", pos=[0.0, 0.0, offset],
                                     size=[0.005, 0, 0], group=4)
         self.model = spec.compile()
         self.data = mujoco.MjData(self.model)

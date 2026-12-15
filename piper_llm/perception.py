@@ -9,12 +9,14 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 from PIL import Image
 
+DINO_LOCAL = Path(__file__).resolve().parents[1] / ".models" / "grounding-dino-tiny"
 DINO_REPO = "IDEA-Research/grounding-dino-tiny"
 SAM3_REPO = "facebook/sam3"  # gated model: needs HF_TOKEN
 
@@ -48,9 +50,10 @@ class Detector:
         if self.backend == "dino":
             from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
 
-            self.proc = AutoProcessor.from_pretrained(DINO_REPO, use_fast=True)
+            source = DINO_LOCAL if DINO_LOCAL.is_dir() else DINO_REPO
+            self.proc = AutoProcessor.from_pretrained(source, backend="torchvision")
             self.model = AutoModelForZeroShotObjectDetection.from_pretrained(
-                DINO_REPO, dtype=torch.float16).to("cuda").eval()
+                source, dtype=torch.float32).to("cuda").eval()
         else:
             from transformers import Sam3Model, Sam3Processor
 
@@ -82,7 +85,6 @@ class Detector:
         torch = self._torch
         text = ". ".join(p.lower() for p in phrases) + "."
         inputs = self.proc(images=img, text=text, return_tensors="pt").to("cuda")
-        inputs["pixel_values"] = inputs["pixel_values"].half()
         with torch.inference_mode():
             raw = self.model(**inputs)
         res = self.proc.post_process_grounded_object_detection(
@@ -128,3 +130,20 @@ def cluster(points: list[Any], min_gap_m: float = 0.015) -> list[Any]:
         if all(float(np.linalg.norm(np.asarray(p) - np.asarray(k))) > min_gap_m for k in kept):
             kept.append(p)
     return kept
+
+
+def carton_colour(rgb, box):
+    """Use saturated pixels inside the box, leaving ambiguous colours unknown."""
+    import cv2
+
+    left, top, right, bottom = np.rint(box).astype(int)
+    crop = rgb[max(top, 0):max(bottom, 0), max(left, 0):max(right, 0)]
+    if not crop.size:
+        return "unknown"
+    h, s, v = cv2.split(cv2.cvtColor(crop, cv2.COLOR_RGB2HSV))
+    valid = (s > 70) & (v > 65)
+    masks = {"red": (h < 10) | (h > 169), "yellow": (h >= 15) & (h <= 37),
+             "blue": (h >= 90) & (h <= 135)}
+    scores = {k: np.mean(mask & valid) for k, mask in masks.items()}
+    best, second, _ = sorted(scores, key=scores.get, reverse=True)
+    return best if scores[best] > max(0.04, 1.4 * scores[second]) else "unknown"

@@ -8,6 +8,7 @@ setting, and the enable and disable sequences live in `piper_init`.
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any
 
@@ -25,6 +26,12 @@ JOINT_SIGN = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
 FOLD_J3_DEG = (6.0, 10.0)  # what a stale joint 3 reads when the arm rests folded
 
 
+def require_legacy_piper():
+    """Keep the original PiPER examples out of all Piper-X workflows."""
+    if os.getenv("ALLOW_LEGACY_PIPER_HARDWARE") != "1":
+        raise RuntimeError("Original PiPER hardware path disabled. Use python -m piper_llm.rua for Piper-X dry-run.")
+
+
 def zero_joint3_at_fold(robot: Any, press_seconds: float = 0.0) -> tuple[float, float, int | None]:
     """Set joint 3's zero where it is, with the piper_sdk demo's sequence.
 
@@ -34,6 +41,7 @@ def zero_joint3_at_fold(robot: Any, press_seconds: float = 0.0) -> tuple[float, 
     for press_seconds, zero set, motor 3 re-enabled, all motors off again.
     Returns (before, after, flag): joint 3 in degrees and the arm's success flag.
     """
+    require_legacy_piper()
     import math
 
     from piper_control import piper_init
@@ -64,6 +72,7 @@ class Arm:
     """Joint-space control of one PiPER arm."""
 
     def __init__(self, cfg: ArmConfig = ArmConfig()) -> None:
+        require_legacy_piper()
         from piper_control import piper_connect, piper_init, piper_interface
 
         self.cfg = cfg

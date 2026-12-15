@@ -21,21 +21,32 @@ Vec = npt.NDArray[np.float64]
 class RealSense:
     """Aligned colour and depth frames from a RealSense camera."""
 
-    def __init__(self, width: int = 1280, height: int = 720, fps: int = 30) -> None:
+    def __init__(self, width: int = 1280, height: int = 720, fps: int = 30,
+                 serial: str | None = None) -> None:
         import pyrealsense2 as rs
 
         self._rs = rs
         self.pipeline = rs.pipeline()
         cfg = rs.config()
+        if serial:
+            cfg.enable_device(serial)
         cfg.enable_stream(rs.stream.color, width, height, rs.format.rgb8, fps)
         cfg.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
         profile = self.pipeline.start(cfg)
-        self.align = rs.align(rs.stream.color)
-        self.scale = profile.get_device().first_depth_sensor().get_depth_scale()
-        intr = profile.get_stream(rs.stream.color).as_video_stream_profile().intrinsics
-        self.fx, self.fy, self.cx, self.cy = intr.fx, intr.fy, intr.ppx, intr.ppy
-        for _ in range(10):  # let auto-exposure settle
-            self.frames()
+        try:
+            self.serial = profile.get_device().get_info(rs.camera_info.serial_number)
+            if serial and self.serial != serial:
+                raise RuntimeError("Camera identity mismatch")
+            self.align = rs.align(rs.stream.color)
+            self.scale = profile.get_device().first_depth_sensor().get_depth_scale()
+            intr = profile.get_stream(rs.stream.color).as_video_stream_profile().intrinsics
+            self.intrinsics = intr
+            self.fx, self.fy, self.cx, self.cy = intr.fx, intr.fy, intr.ppx, intr.ppy
+            for _ in range(10):
+                self.frames()
+        except BaseException:
+            self.pipeline.stop()
+            raise
 
     def frames(self) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.float32]]:
         """One colour frame (RGB) and one depth frame (metres)."""
@@ -56,6 +67,17 @@ class Frame:
         self.rot = np.array(data["rotation"], dtype=np.float64).reshape(3, 3)
         self.pos = np.array(data["translation"], dtype=np.float64)
         self.cam = camera
+
+    @classmethod
+    def from_transform(cls, camera, rotation, translation):
+        frame = cls.__new__(cls)
+        frame.cam = camera
+        frame.rot = np.asarray(rotation, dtype=float).reshape(3, 3)
+        frame.pos = np.asarray(translation, dtype=float).reshape(3)
+        if (not np.isfinite(frame.pos).all() or not np.allclose(frame.rot.T @ frame.rot, np.eye(3))
+                or not np.isclose(np.linalg.det(frame.rot), 1)):
+            raise ValueError("Invalid camera transform")
+        return frame
 
     def to_base(self, px: float, py: float, depth: npt.NDArray[np.float32],
                 ring: int = 0) -> Vec | None:
@@ -101,3 +123,13 @@ def save_calibration(rotation: Any, translation: Any, joint_offsets: Any = (0.0,
         "translation": np.asarray(translation).reshape(3).tolist(),
         "joint_offsets": np.asarray(joint_offsets, dtype=float).reshape(6).tolist(),
     }, indent=1))
+
+
+def fit_transform(cam_points: np.ndarray, base_points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Least-squares rigid transform from camera points to base points (Kabsch)."""
+    c_mean, b_mean = cam_points.mean(0), base_points.mean(0)
+    h = (cam_points - c_mean).T @ (base_points - b_mean)
+    u, _, vt = np.linalg.svd(h)
+    d = np.sign(np.linalg.det(vt.T @ u.T))
+    rot = vt.T @ np.diag([1.0, 1.0, d]) @ u.T
+    return rot, b_mean - rot @ c_mean

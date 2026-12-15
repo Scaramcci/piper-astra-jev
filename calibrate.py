@@ -32,7 +32,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from piper_llm.camera import RealSense, save_calibration
+from piper_llm.camera import RealSense, save_calibration, fit_transform
 from piper_llm.config import ArmConfig
 from piper_llm.kinematics import TIP_OFFSET_M, Kinematics
 
@@ -40,16 +40,6 @@ OUT = Path(__file__).resolve().parent / "out"
 WINDOW = "calibration"
 GOOD_M = 0.010  # accept when every residual is under this
 RETOUCH_M = 0.008  # ask to re-touch markers above this
-
-
-def fit_transform(cam_points: np.ndarray, base_points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Least-squares rigid transform from camera points to base points (Kabsch)."""
-    c_mean, b_mean = cam_points.mean(0), base_points.mean(0)
-    h = (cam_points - c_mean).T @ (base_points - b_mean)
-    u, _, vt = np.linalg.svd(h)
-    d = np.sign(np.linalg.det(vt.T @ u.T))
-    rot = vt.T @ np.diag([1.0, 1.0, d]) @ u.T
-    return rot, b_mean - rot @ c_mean
 
 
 def fit(records: list[dict], kin: Kinematics) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -156,6 +146,8 @@ def report(off: np.ndarray, pos: np.ndarray, res: np.ndarray) -> None:
 
 
 def main() -> None:
+    from piper_llm.arm import require_legacy_piper
+    require_legacy_piper()
     from piper_control import piper_interface
 
     OUT.mkdir(exist_ok=True)

@@ -17,7 +17,9 @@ when power is cut. `Arm` re-zeros it by itself at connect when the arm rests
 folded. For the last half degree of play, press the forearm against its stop
 and run `python zero_joint3.py` instead. `calibrate.py` needs it done first.
 
-## 2. Arm, read-only
+## 2. Arm initialization (live hardware)
+
+**Warning**  Constructing `Arm` can enable motors, reset the arm and gripper, and write joint 3 zero. For an offline check use `python -I scripts/check_env.py` from the repository root.
 
 ```python
 from piper_llm.arm import Arm
