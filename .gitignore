@@ -5,3 +5,8 @@ __pycache__/
 out/
 logs/
 .ipynb_checkpoints/
+.models/
+calibration.local.json
+*.mp4
+*.bag
+*.zip

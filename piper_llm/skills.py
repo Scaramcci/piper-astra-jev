@@ -339,9 +339,25 @@ def plan_grasp(det: Any, rgb: Any, depth: Any, frame: Any, scene: SceneConfig,
         if grasp is not None:
             return np.asarray(grasp[0], dtype=np.float64), float(grasp[1])
     at = frame.to_base(det.centre[0], det.centre[1], depth)
+    used_depth = at is not None
+    if at is None:
+        at = frame.ray_to_z(det.centre[0], det.centre[1], scene.grasp_z)
     if at is None or at[2] > scene.target_max_z:
         return None
-    return np.array([at[0], at[1], max(scene.grasp_z, float(at[2]) - scene.pad_depth)]), 0.0
+    if used_depth and scene.grasp_depth_push_m > 0.0:
+        d_xy = frame.ray_dir(det.centre[0], det.centre[1])[:2]
+        n = float(np.linalg.norm(d_xy))
+        if n > 1e-6:
+            at = np.array([at[0] + d_xy[0] / n * scene.grasp_depth_push_m,
+                           at[1] + d_xy[1] / n * scene.grasp_depth_push_m, at[2]])
+    if scene.fixed_grasp_z is not None:
+        z_grasp = float(scene.fixed_grasp_z)
+    elif scene.fixed_tray_z is not None:
+        # Open-vocabulary object on calibrated bench: use measured 3D box-centre height, safely above table.
+        z_grasp = float(np.clip(at[2], scene.table_z + 0.032, 0.15))
+    else:
+        z_grasp = max(scene.grasp_z, float(at[2]) - scene.pad_depth)
+    return np.array([at[0], at[1], z_grasp]), float(scene.grasp_yaw)
 
 
 @dataclass
@@ -362,6 +378,18 @@ class Runner:
     fixed_lean: float | None = None  # hold this lean (rad) about the fingers' line instead of the smallest that reaches
     _last: tuple[Vec, float] | None = None  # (joints, yaw) last commanded, for the next move
     _lean: float = 0.0  # lean of the last reach solution, tried first next time
+
+    @property
+    def _joint_low(self) -> Vec:
+        return np.asarray(getattr(self.kin, "joint_low", JOINT_LOW), dtype=np.float64)
+
+    @property
+    def _joint_high(self) -> Vec:
+        return np.asarray(getattr(self.kin, "joint_high", JOINT_HIGH), dtype=np.float64)
+
+    @property
+    def _wrist_pitch_idx(self) -> int:
+        return int(getattr(self.kin, "wrist_pitch_idx", 4))
 
     def move_tool_to(self, skill: str, target_xyz: Vec, yaw: float, gripper: float,
                      clearance: Callable[[Vec], float] | None = None,
@@ -404,6 +432,9 @@ class Runner:
                 return False, f"arm settled {1000 * gap:.0f} mm and {behind:.0f} deg short of the target"
             step = self.gov.step_size(
                 skill, clearance(pose[:3]) if clearance else max(0.0, pose[2]))
+            if cmd[2] > 0.20:
+                step = min(step, 0.005)  # smoother elbow motion when carrying tall objects high up
+            prev_cmd, prev_yaw = cmd.copy(), yaw_cmd
             if float(np.linalg.norm(cmd - pose[:3])) < self.leash_m:
                 remaining = float(np.linalg.norm(target - cmd))
                 cmd = target if remaining <= step else cmd + (target - cmd) * step / remaining
@@ -411,11 +442,17 @@ class Runner:
             q_new, err = self.solve(cmd, yaw_cmd, q_cmd)
             if err > 0.003:
                 return False, f"no IK solution for {np.round(cmd, 3).tolist()}"
-            over = np.where((q_new < JOINT_LOW) | (q_new > JOINT_HIGH))[0]
+            lo, hi = self._joint_low, self._joint_high
+            over = np.where((q_new < lo) | (q_new > hi))[0]
             if over.size:  # the arm would clamp it and go somewhere else
                 j = int(over[0])
                 return False, (f"joint {j + 1} would need {np.degrees(q_new[j]):.0f} deg at "
                                f"{np.round(cmd, 3).tolist()}, beyond its limit")
+            # If a single Cartesian step causes a slightly large joint step near singularity, try half-step once.
+            if float(np.max(np.abs(q_new - q_cmd))) > self.gov.limits.max_joint_step_rad and float(np.linalg.norm(cmd - prev_cmd)) > 0.002:
+                cmd = 0.5 * (prev_cmd + cmd)
+                yaw_cmd = 0.5 * (prev_yaw + yaw_cmd)
+                q_new, err = self.solve(cmd, yaw_cmd, q_cmd)
             ok, why = self.gov.check_joint_step(skill, q_new, q_cmd)
             if not ok:
                 return False, why
@@ -473,9 +510,10 @@ class Runner:
         yaw0 = self._last[1] if near_last else float(pose0[3])
         turn = (yaw - yaw0 + math.pi) % (2 * math.pi) - math.pi
         dist = float(np.linalg.norm(target - p0))
+        lo, hi = self._joint_low, self._joint_high
         if joint_space:
             q1, err = self.kin.ik(target, yaw, q0, iters=400, tilt=lean1, about_fingers=self.fixed_lean is not None)
-            if err > 0.002 or np.any(q1 < JOINT_LOW) or np.any(q1 > JOINT_HIGH):
+            if err > 0.002 or np.any(q1 < lo) or np.any(q1 > hi):
                 return False, f"no pose for {np.round(target, 3).tolist()}"
             n = max(2, int(math.ceil(float(np.degrees(np.abs(q1 - q0).max())) / 0.25)))
             path = q0 + (q1 - q0) * np.linspace(0.0, 1.0, n + 1)[:, None]
@@ -490,7 +528,7 @@ class Runner:
             f = i / n
             q, err = self.kin.ik(p0 + (target - p0) * f, yaw0 + turn * f, q, iters=200,
                                  tilt=lean0 + (lean1 - lean0) * f, about_fingers=self.fixed_lean is not None)
-            if err > 0.002 or np.any(q < JOINT_LOW) or np.any(q > JOINT_HIGH):
+            if err > 0.002 or np.any(q < lo) or np.any(q > hi):
                 return False, f"no smooth path: {np.round(p0 + (target - p0) * f, 3).tolist()} is out of reach"
             if np.degrees(np.abs(q - path[-1]).max()) > 2.0:
                 return False, f"no smooth path: the joints jump near {np.round(p0 + (target - p0) * f, 3).tolist()}"
@@ -547,13 +585,14 @@ class Runner:
             return float((yaw + math.pi) % (2 * math.pi) - math.pi)
         kept = self._lean
         best: tuple[float, float] | None = None
+        lo, hi = self._joint_low, self._joint_high
         try:
             for cand in (yaw, yaw + math.pi):
                 q, err = self.solve(np.asarray(target, dtype=np.float64), cand, seed)
-                if err > 0.003 or np.any(q < JOINT_LOW) or np.any(q > JOINT_HIGH):
+                if err > 0.003 or np.any(q < lo) or np.any(q > hi):
                     continue
                 turn = 0.0 if prefer is None else abs((cand - prefer + math.pi) % (2 * math.pi) - math.pi)
-                margin = min(q[5] - JOINT_LOW[5], JOINT_HIGH[5] - q[5])
+                margin = min(q[5] - lo[5], hi[5] - q[5])
                 cost = turn + (0.0 if margin > math.radians(15.0) else math.pi / 2)  # near the limit, a path can cross it
                 if best is None or cost < best[0]:
                     best = (cost, float((cand + math.pi) % (2 * math.pi) - math.pi))
@@ -569,8 +608,11 @@ class Runner:
         max_reach_tilt_rad: a hanging object does not mind how the gripper is
         angled, only where the fingers are. The lean changes by a degree or two
         per waypoint, so the wrist never jumps."""
+        lo, hi = self._joint_low, self._joint_high
+        pidx = self._wrist_pitch_idx
+
         def fits(q: Vec, err: float) -> bool:
-            return err <= 0.003 and bool(np.all(q >= JOINT_LOW) and np.all(q <= JOINT_HIGH))
+            return err <= 0.003 and bool(np.all(q >= lo) and np.all(q <= hi))
 
         if self.fixed_lean is not None:  # a set lean, reached a degree or two per waypoint
             two = math.radians(2.0)
@@ -578,7 +620,7 @@ class Runner:
             return self.kin.ik(target, yaw, seed, iters=200, tilt=self._lean, about_fingers=True)
         q, err = self.kin.ik(target, yaw, seed)
         tilt = 0.0
-        excess = q[4] - JOINT_HIGH[4]
+        excess = q[pidx] - hi[pidx]
         if excess > 0:
             tilt = min(excess + math.radians(1.0), self.max_tilt_rad)
             q, err = self.kin.ik(target, yaw, seed, tilt=tilt)
