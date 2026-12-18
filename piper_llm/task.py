@@ -19,7 +19,7 @@ gripper empty.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import cv2
@@ -108,6 +108,14 @@ class PickPlace:
     released: bool = False
     pick: Vec | None = None  # where the gripper closed, to put the object back
     missed: int = 0  # grasps that left the gripper empty: it closed on nothing, or the part slipped out
+    max_misses: int = 3  # allow up to 2 recovery retries before aborting
+    recoveries: int = 0  # number of closed-loop recovery cycles triggered
+    need_clear_replan: bool = False  # retreat to clear view, then re-detect moved object
+    place_offset_xy: tuple[float, float] = (0.0, 0.0)  # optional slot offset inside tray for multi-object runs
+    stacking: bool = False  # True when placing one box directly atop another box
+    cup_insert: bool = False  # True when inserting a tall object into a narrow-mouth cup
+    aligned: bool = False  # True once same-camera visual servo alignment finishes
+    align_metrics: dict[str, Any] = field(default_factory=dict)
     plan_problem: str = ""  # why the plan cannot be carried out; each reach check replaces its own
     clear_z_override: float | None = None  # raised automatically for tall open-vocabulary objects
 
@@ -116,30 +124,55 @@ class PickPlace:
         return max(self.scene.approach_z, self.clear_z_override or 0.0)
 
     @property
+    def align_z(self) -> float:
+        if self.cup_insert:
+            return float(min(0.26, (self.rim or self.scene.place_rim_z) + self.hang + 0.022))
+        return float(self.floor + self.hang + 0.028)
+
+    @property
+    def retreat_z(self) -> float:
+        if self.stacking:
+            return float(max(self.approach_z, self.release_z + 0.095))
+        if self.cup_insert:
+            return float(max(self.carry_z, min(0.265, self.release_z + 0.13)))
+        return self.approach_z
+
+    @property
     def problem(self) -> str:
         """Why the run must stop: a plan the arm cannot carry out, or grasps that keep missing."""
-        if self.missed >= 2:
+        if self.missed >= self.max_misses:
             return f"the gripper held nothing after {self.missed} grasps"
         return self.plan_problem
 
     @property
     def carry_z(self) -> float:
         rim = self.scene.place_rim_z if self.rim is None else self.rim
-        return max(self.approach_z, rim + self.hang + self.clearance)
+        extra = 0.04 if self.stacking else (0.035 if self.cup_insert else self.clearance)
+        return float(min(0.265, max(self.approach_z, rim + self.hang + extra)))
 
     @property
     def release_z(self) -> float:
+        if self.stacking:
+            return float(self.floor + self.hang + 0.004)
+        if self.cup_insert:
+            rim = self.scene.place_rim_z if self.rim is None else self.rim
+            # Keep closed fingertips (27 mm below TCP) safely above the cup rim while inserting object deep inside.
+            min_rim_clear = rim + 0.027 + 0.008
+            return float(max(self.floor + self.hang + 0.008, min_rim_clear))
         return max(self.scene.place_z, self.floor + self.hang + self.release_gap)
 
     # --- what the decider sees --------------------------------------------------
     def observe(self, rgb: Any, depth: Any, pose: Vec, arm: Any) -> dict[str, Any]:
         held, closed = arm.holding(), arm.closed()
-        if not (held or closed or self.released):
+        tz = float(pose[2])
+        clear = tz > (self.retreat_z if self.released else self.approach_z) - 0.015
+        if self.need_clear_replan and clear and not closed and not held:
+            # Arm has retreated clear after a missed grasp: clear flag so fresh unobstructed plan runs now.
+            self.need_clear_replan = False
+        if not (held or closed or self.released or self.need_clear_replan):
             self._plan(rgb, depth, pose)
         self._see_tray(rgb, depth, pose)
         g = None if self.released else self.grasp
-        tz = float(pose[2])
-        clear = tz > self.approach_z - 0.015
         return {
             "tool_xyz": np.round(pose[:3], 3).tolist(),
             "target_xy": None if g is None else np.round(g[:2], 3).tolist(),
@@ -155,6 +188,10 @@ class PickPlace:
             "object_held": bool(held),
             "object_placed": bool(self.released),
             "fingers_jammed": bool(arm.jammed()),
+            "stacking": bool(self.stacking or self.cup_insert),
+            "aligned": bool(self.aligned),
+            "need_replan": bool(self.need_clear_replan),
+            "missed_grasps": int(self.missed),
             "task_complete": bool(self.released and not held and clear),
         }
 
@@ -217,22 +254,60 @@ class PickPlace:
         t = self.detector.best(rgb, self.scene.place_target, max_px=self.scene.place_max_px)
         if t is None:
             return
-        if self.scene.fixed_tray_z is not None:
+        if self.scene.fixed_tray_z is not None and self.scene.place_target == "tray":
             p = self.frame.ray_to_z(*t.centre, self.scene.fixed_tray_z)
             if p is None:
                 return
             self.tray = np.asarray(p, dtype=np.float64)
+            self.tray[0] += float(self.place_offset_xy[0])
+            self.tray[1] += float(self.place_offset_xy[1])
             self.rim = self.scene.place_rim_z
             self.floor = self.scene.place_floor_z
-        else:
-            p = self.frame.to_base(*t.centre, depth)
+        elif self.cup_insert:
+            # Narrow-mouth plastic cup (inner dia 75 mm, height 84 mm -> midpoint Z ≈ 0.043 m):
+            # ray_to_z at cup vertical midpoint is immune to translucent/glossy plastic depth dropouts!
+            mid_z = float(0.5 * (self.scene.place_floor_z + self.scene.place_rim_z))
+            p = self.frame.ray_to_z(*t.centre, mid_z)
+            if p is None:
+                p = self.frame.to_base(*t.centre, depth)
             if p is None:
                 return
             self.tray = np.asarray(p, dtype=np.float64)
+            self.floor = self.scene.place_floor_z
+            self.rim = self.scene.place_rim_z
+        elif self.stacking:
+            # Base carton for stacking: use depth + horizontal ray push (same centering as grasp).
+            p = self.frame.to_base(*t.centre, depth)
+            used_depth = p is not None
+            if p is None:
+                p = self.frame.ray_to_z(*t.centre, 0.052)
+            if p is None:
+                return
+            if used_depth and self.scene.grasp_depth_push_m > 0.0:
+                d_xy = self.frame.ray_dir(*t.centre)[:2]
+                n = float(np.linalg.norm(d_xy))
+                if n > 1e-6:
+                    p = np.array([p[0] + d_xy[0] / n * self.scene.grasp_depth_push_m,
+                                  p[1] + d_xy[1] / n * self.scene.grasp_depth_push_m, p[2]])
+            self.tray = np.asarray(p, dtype=np.float64)
+            self.floor = self.scene.place_floor_z
+            self.rim = self.scene.place_rim_z
+        else:
+            p = self.frame.to_base(*t.centre, depth)
+            if p is None and self.scene.fixed_tray_z is not None:
+                p = self.frame.ray_to_z(*t.centre, self.scene.fixed_tray_z)
+            if p is None:
+                return
+            self.tray = np.asarray(p, dtype=np.float64)
+            self.tray[0] += float(self.place_offset_xy[0])
+            self.tray[1] += float(self.place_offset_xy[1])
             h = detection_points(t, depth, self.frame)[:, 2]
             if h.size > 50:
                 self.rim = float(np.percentile(h, 98))
                 self.floor = float(np.clip(np.percentile(h, 5), 0.0, 0.03))
+            else:
+                self.rim = self.scene.place_rim_z
+                self.floor = self.scene.place_floor_z
         if self.grasp is not None:
             self._check_reach()
 
@@ -285,17 +360,139 @@ class PickPlace:
                 return None, yaw, 0.0
             zz = self.carry_z if skill == "move_over_place" else self.release_z
             return np.array([self.tray[0], self.tray[1], zz]), yaw, 0.0
+        if skill == "align_over_place":
+            if self.tray is None:
+                return None, yaw, 0.0
+            return np.array([self.tray[0], self.tray[1], self.align_z]), yaw, 0.0
         if skill == "open_gripper":
             return here.copy(), yaw, 1.0
         if skill == "retreat":
-            return np.array([here[0], here[1], max(self.approach_z, z)]), yaw, 1.0
+            if self.need_clear_replan:
+                # Pull back to an unobstructed ready XY while lifting so the fixed camera sees the whole table cleanly.
+                return np.array([0.28, 0.0, max(self.approach_z, z)]), yaw, 1.0
+            return np.array([here[0], here[1], max(self.retreat_z, z)]), yaw, 1.0
         return None, yaw, 1.0
+
+    def run_visual_align(
+        self,
+        cam: Any,
+        runner: Any,
+        arm: Any,
+        *,
+        max_iters: int = 2,
+        tol_m: float = 0.003,
+        max_step_m: float = 0.020,
+        save_dir: Any = None,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        """Same-camera relative visual servoing over the base carton before slow vertical release.
+
+        Detects BOTH the held top carton and the stationary base carton in the same camera frame,
+        projects each onto its known vertical midpoint Z via `ray_to_z` (canceling extrinsic bias
+        and front-face thickness offset), and applies damped XY corrections.
+        """
+        import time
+
+        if self.tray is None:
+            return False, "no place target to align over", {}
+
+        # 1. Hover gently down to align_z over the initial estimate of the base carton.
+        hover = np.array([self.tray[0], self.tray[1], self.align_z], dtype=np.float64)
+        ok, why = runner.move_tool_to("align_over_place", hover, self.grasp_yaw, 0.0)
+        if not ok:
+            return False, why, {}
+        time.sleep(0.25)
+
+        metrics: dict[str, Any] = {"iters": [], "before_mm": None, "after_mm": None}
+        base_mid_z = (
+            float(0.5 * (self.scene.place_floor_z + self.scene.place_rim_z))
+            if self.cup_insert
+            else float(self.scene.table_z + 0.051)
+        )
+        last_vis = None
+
+        for it in range(max_iters + 1):
+            rgb, _ = cam.frames()
+            pose = runner.kin.tool_pose(arm.joints())
+            held_det = self.detector.best(rgb, self.scene.target, max_px=self.scene.target_max_px)
+            base_det = self.detector.best(rgb, self.scene.place_target, max_px=self.scene.place_max_px)
+            if held_det is None or base_det is None:
+                metrics["note"] = f"iter {it}: missing det (held={held_det is not None}, base={base_det is not None})"
+                break
+
+            held_pt = self.frame.ray_to_z(*held_det.centre, float(pose[2]))
+            base_pt = self.frame.ray_to_z(*base_det.centre, base_mid_z)
+            if held_pt is None or base_pt is None:
+                metrics["note"] = f"iter {it}: ray_to_z failed"
+                break
+
+            err_xy = base_pt[:2] - held_pt[:2]
+            err_m = float(np.linalg.norm(err_xy))
+            err_mm = round(err_m * 1000.0, 2)
+            if metrics["before_mm"] is None:
+                metrics["before_mm"] = err_mm
+            metrics["after_mm"] = err_mm
+            metrics["iters"].append({
+                "iter": it,
+                "held_xy": np.round(held_pt[:2], 4).tolist(),
+                "base_xy": np.round(base_pt[:2], 4).tolist(),
+                "err_xy_mm": np.round(err_xy * 1000.0, 2).tolist(),
+                "err_mm": err_mm,
+            })
+
+            vis = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            for det, col, lbl in ((held_det, (0, 230, 255), f"held:{self.scene.target}"),
+                                  (base_det, (40, 220, 40), f"base:{self.scene.place_target}")):
+                x0, y0, x1, y1 = [int(round(v)) for v in det.box]
+                cv2.rectangle(vis, (x0, y0), (x1, y1), col, 2)
+                cv2.putText(vis, lbl, (x0, max(16, y0 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2)
+            cv2.putText(
+                vis,
+                f"align iter={it} err={err_mm:.1f}mm (before={metrics['before_mm']:.1f}mm)",
+                (10, 26),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (255, 255, 255),
+                2,
+            )
+            last_vis = vis
+
+            if err_m <= tol_m or it == max_iters:
+                break
+            if err_m > 0.035:
+                metrics["note"] = f"iter {it}: outlier error {err_mm:.1f} mm ignored"
+                break
+
+            step_xy = 0.8 * err_xy
+            step_norm = float(np.linalg.norm(step_xy))
+            if step_norm > max_step_m:
+                step_xy *= max_step_m / step_norm
+
+            new_xy = pose[:2] + step_xy
+            corr = np.array([new_xy[0], new_xy[1], self.align_z], dtype=np.float64)
+            ok_c, why_c = runner.move_tool_to("align_over_place", corr, self.grasp_yaw, 0.0)
+            if not ok_c:
+                metrics["note"] = f"correction stopped: {why_c}"
+                break
+            self.tray[0], self.tray[1] = float(new_xy[0]), float(new_xy[1])
+            time.sleep(0.25)
+
+        if save_dir is not None and last_vis is not None:
+            from pathlib import Path
+            cv2.imwrite(str(Path(save_dir) / "align_debug.jpg"), last_vis)
+
+        self.aligned = True
+        self.align_metrics = metrics
+        detail = f"align {metrics.get('before_mm')}mm -> {metrics.get('after_mm')}mm"
+        return True, detail, metrics
 
     def after(self, skill: str, reached: bool, state: dict[str, Any], pose: Vec) -> None:
         if skill == "close_gripper":
             self.pick = np.asarray(pose[:3], dtype=np.float64).copy()
         if skill == "open_gripper" and not state["object_held"]:
             self.missed += 1  # nothing to let go: the grasp missed, or the part slipped out on the way
+            self.recoveries += 1
+            self.grasp = None  # force fresh re-detection once retreated to clear view
+            self.need_clear_replan = True
         elif skill == "open_gripper" and reached and state["over_place_target"]:
             self.released = True
 

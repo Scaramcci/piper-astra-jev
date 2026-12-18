@@ -107,17 +107,22 @@ def load_run_row(run_dir: Path) -> dict | None:
     seq = make_sequence_image(run_dir)
     return {
         "run": run_dir.name,
+        "exec_mode": s.get("exec_mode", "local" if s.get("model") == "local_rule" else "step"),
         "tag": s.get("tag", ""),
         "prompt": s.get("prompt", ""),
         "model": s.get("model", ""),
         "target": s.get("target") or (s.get("selection") or {}).get("target", ""),
         "status": s.get("status", ""),
         "steps": len(events),
+        "recoveries": s.get("recoveries", 0),
         "median_decision_s": med_dec,
         "total_s": total_s if total_s is not None else "",
         "api_calls": s.get("api_calls", 0),
         "total_tokens": s.get("total_tokens", 0),
         "speed_percent": s.get("speed_percent", ""),
+        "grasp_yaw_deg": s.get("grasp_yaw_deg", ""),
+        "align_err_before_mm": s.get("align_err_before_mm", ""),
+        "align_err_after_mm": s.get("align_err_after_mm", ""),
         "video": str(run_dir / "colour.mp4") if (run_dir / "colour.mp4").is_file() else "",
         "sequence": str(seq) if seq else "",
     }
@@ -134,9 +139,10 @@ def summarize_all() -> list[dict]:
 
     OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     fields = [
-        "run", "tag", "prompt", "model", "target", "status",
-        "steps", "median_decision_s", "total_s", "api_calls",
-        "total_tokens", "speed_percent", "video", "sequence",
+        "run", "exec_mode", "tag", "prompt", "model", "target", "status",
+        "steps", "recoveries", "median_decision_s", "total_s", "api_calls",
+        "total_tokens", "speed_percent", "grasp_yaw_deg",
+        "align_err_before_mm", "align_err_after_mm", "video", "sequence",
     ]
     with OUT_CSV.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
@@ -146,14 +152,14 @@ def summarize_all() -> list[dict]:
     lines = [
         "# Piper-X 实验汇总表",
         "",
-        "| 编号 | 标签 | 指令 (Prompt) | 模型 | 目标 | 状态 | 步数 | 单步中位耗时(s) | 总耗时(s) | Tokens | 序列图 |",
-        "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
+        "| 编号 | 模式 | 标签 | 指令 (Prompt) | 目标 | 状态 | 步数 | 恢复 | API次数 | 总耗时(s) | Tokens | 序列图 |",
+        "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for r in rows:
         seq_md = f"`{Path(r['sequence']).relative_to(ROOT)}`" if r["sequence"] else "-"
         lines.append(
-            f"| `{r['run']}` | {r['tag'] or '-'} | {r['prompt']} | `{r['model']}` | {r['target']} | "
-            f"**{r['status']}** | {r['steps']} | {r['median_decision_s']} | {r['total_s']} | {r['total_tokens']} | {seq_md} |"
+            f"| `{r['run']}` | `{r['exec_mode']}` | {r['tag'] or '-'} | {r['prompt']} | {r['target']} | "
+            f"**{r['status']}** | {r['steps']} | {r['recoveries']} | {r['api_calls']} | {r['total_s']} | {r['total_tokens']} | {seq_md} |"
         )
 
     done_n = sum(1 for r in rows if r["status"] == "done")

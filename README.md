@@ -1,8 +1,12 @@
-# piper-astra-jev (Piper-X Clean Port)
+# piper-astra-jev (Piper-X Real-Robot Port)
 
-干净的 **AgileX Piper-X + V2 100mm 夹爪 + 固定 RealSense D455 + 本地 Grounding DINO + 多模态大模型** 开放词汇实机抓放复现（基于原项目 `10d671e` 精简重构，不复位机械臂、不改写 J3 零点、退出时不掉使能）。
+基于原项目 `10d671e` 在 **AgileX Piper-X + V2 100mm 夹爪 + 固定 RealSense D455 + 本地 Grounding DINO + 多模态大模型** 上重构升级的分层式具身抓放系统，支持：
+- **分层混合提速（`--mode hybrid`）**：首帧 VLM 任务拆解 + 本地零延迟闭环执行 + 终局 VLM 视觉验收（较逐帧模式提速 ~1.8×、API 降 80%、Token 降 ~90%）；
+- **动态扰动空抓自恢复 & 多步长程连续抓放**；
+- **高精度操作**：双盒竖直叠放、窄口塑料杯入杯（含同相机相对视觉伺服 `align_over_place` 与 `Runner.glide` `15 mm/s` 慢速防撞下放）；
+- **安全保证**：绝不复位/摔臂、不改写 J3 零点、强校验非 `TEACHING_MODE`、退出与 `Ctrl+C` 保持姿态安全断连。
 
-📄 **完整实机实验数据、手眼标定与关键帧序列图见：[docs/PIPERX_EXPERIMENTS.md](docs/PIPERX_EXPERIMENTS.md)**（原始汇总表：[docs/experiments.csv](docs/experiments.csv)）
+📄 **完整 26 轮实机实验报告、量化对比与过程序列图见：[docs/PIPERX_EXPERIMENTS.md](docs/PIPERX_EXPERIMENTS.md)**（原始汇总表：[docs/experiments.csv](docs/experiments.csv) · 迭代进度：[docs/PROGRESS.md](docs/PROGRESS.md)）
 
 ## 快速开始（Piper-X 实机）
 
@@ -15,14 +19,14 @@ cd ~/Project/实习项目/piper-astra-jev
 # 2. 手眼标定（失能状态下指尖依次碰 6~8 个棋盘格交点，生成 calibration.local.json）
 .venv/bin/python -I calibrate.py --tip-mm 147 --tcp-mm 120
 
-# 3. Dry-run（跑真实模型决策与规划，不使能、不动臂）
-.venv/bin/python -I run_pick_place.py --prompt "把黄色饮料盒竖直放入绿色托盘。" --dry-run
+# 3. 混合提速模式（默认 --mode hybrid，支持单步/多步/叠放/入杯/开放词汇）
+.venv/bin/python -I run_pick_place.py --prompt "把黄色饮料盒竖直放入绿色托盘。"
+.venv/bin/python -I run_pick_place.py --prompt "先把红色饮料盒放进绿色托盘，再把蓝色饮料盒也放进绿色托盘。"
+.venv/bin/python -I run_pick_place.py --prompt "把黄色饮料盒竖直叠放到红色饮料盒的顶面上。"
+.venv/bin/python -I run_pick_place.py --prompt "把可口可乐罐竖直放进塑料杯子里。"
 
-# 4. 低速实机抓放（支持开放词汇与空间指令，默认 speed=10%、自动录像与汇总）
-.venv/bin/python -I run_pick_place.py --prompt "把那瓶可口可乐抓进绿色盘子里"
-.venv/bin/python -I run_pick_place.py --prompt "把最右面那个蓝色的盒子抓进绿色盘子里"
-
-# 5. 重新汇总全部实机实验表与 6 格过程序列图
+# 4. 逐帧基线模式对比（--mode step）与实验汇总
+.venv/bin/python -I run_pick_place.py --mode step --prompt "把黄色饮料盒竖直放入绿色托盘。"
 .venv/bin/python -I summarize_runs.py
 ```
 

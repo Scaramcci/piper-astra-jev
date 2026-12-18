@@ -120,7 +120,7 @@ class Astra:
     key: str = field(default="", repr=False)
     timeout: float = 150.0
     stream: bool = True
-    retries: int = 2
+    retries: int = 4
     calls: int = 0
     seconds: float = 0.0
     history: list[str] = field(default_factory=list)
@@ -210,7 +210,9 @@ class Astra:
             except (httpx.TimeoutException, httpx.HTTPError, ValueError, RuntimeError) as exc:
                 last_exc = exc
                 if attempt < self.retries:
-                    time.sleep(2.0 * (attempt + 1))
+                    wait = 2.0 * (attempt + 1)
+                    print(f"  [API 重试 {attempt + 1}/{self.retries}] {type(exc).__name__}: {str(exc)[:100]} ({wait:.0f}s 后重试)")
+                    time.sleep(wait)
                     continue
                 raise
             finally:
@@ -246,6 +248,87 @@ class Astra:
         )
         data = self._call_tool("select_target", schema, text, {"scene": rgb})
         return str(data["target"]).strip().lower(), str(data["note"])
+
+    def plan_tasks(
+        self,
+        prompt: str,
+        candidates: list[str],
+        rgb: npt.NDArray[np.uint8],
+    ) -> tuple[list[dict[str, str]], str]:
+        """Parse a single or multi-step natural language prompt into ordered pick-and-place subtasks."""
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "pick_target": {"type": "string"},
+                            "place_target": {"type": "string"},
+                        },
+                        "required": ["pick_target", "place_target"],
+                    },
+                },
+                "note": {"type": "string"},
+            },
+            "required": ["tasks", "note"],
+        }
+        text = (
+            f"User request: {prompt}\n"
+            "Look carefully at the tabletop image and break the request into an ordered list of "
+            "pick-and-place subtasks (`tasks`).\n"
+            "Label rules for `pick_target` and `place_target`:\n"
+            f"- For colored milk cartons {candidates}, use the exact color name from {candidates}.\n"
+            "- For the green tray/plate destination, use 'tray'.\n"
+            "- For any other visible object (e.g., soda can, water bottle, cup, marker pen, screwdriver), "
+            "use a concise 1-2 word lowercase English phrase suitable for Grounding DINO "
+            "(e.g., 'soda can', 'water bottle', 'cup', 'marker pen').\n"
+            "- If the user asks for multiple objects (e.g., 'first A then B' or 'both A and B'), "
+            "output one subtask per object in the requested order.\n"
+            "- If any requested target object or destination is NOT visible or the request contradicts "
+            "what is on the table, return an empty list `tasks: []` and explain why in `note`.\n"
+            "Give a short note."
+        )
+        data = self._call_tool("plan_tasks", schema, text, {"scene": rgb})
+        tasks = [
+            {
+                "pick_target": str(item["pick_target"]).strip().lower(),
+                "place_target": str(item["place_target"]).strip().lower(),
+            }
+            for item in (data.get("tasks") or [])
+            if str(item.get("pick_target", "")).strip().lower() not in ("", "none")
+        ]
+        return tasks, str(data.get("note", ""))
+
+    def verify_done(
+        self,
+        prompt: str,
+        summary_text: str,
+        rgb: npt.NDArray[np.uint8],
+    ) -> tuple[bool, str]:
+        """Final closed-loop visual check after local skill execution completes."""
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "done": {"type": "boolean"},
+                "note": {"type": "string"},
+            },
+            "required": ["done", "note"],
+        }
+        text = (
+            f"Original user request: {prompt}\n"
+            f"Execution summary: {summary_text}\n"
+            "Look at the final tabletop image after the robot retreated. "
+            "Set `done` to true if the requested object(s) are now placed in/on the destination; "
+            "set `done` to false if the task clearly failed or the object is still in its original spot. "
+            "Give a brief note."
+        )
+        data = self._call_tool("verify_done", schema, text, {"scene": rgb})
+        return bool(data["done"]), str(data.get("note", ""))
 
     def choose(
         self,
