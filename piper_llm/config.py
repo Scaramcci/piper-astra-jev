@@ -1,4 +1,4 @@
-"""Limits and fixed numbers for the real arm. Review these before every run."""
+"""Limits and hardware defaults for Piper-X (and upstream PiPER)."""
 
 from __future__ import annotations
 
@@ -7,25 +7,51 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
-CALIB = Path(__file__).resolve().parent.parent / "calibration.json"
+ROOT = Path(__file__).resolve().parent.parent
+CALIB = ROOT / "calibration.local.json"
 
-# piper_sdk joint limits (rad), inset by 0.05 for margin. Joint 6 is held to
-# +-100 deg (datasheet), not +-120: commanding beyond it has dropped the arm into
-# its protective damp in practice.
+# Known bench hardware serials (can always be overridden by CLI/arguments).
+FIXED_CAMERA_SERIAL = "254922306285"
+WRIST_CAMERA_SERIAL = "260722303168"
+FOLLOWER_CAN_SERIAL = "004E00244148570A20343133"
+LEADER_CAN_SERIAL = "004000244148571320343133"
+
+# Piper-X joint limits (rad): intersection of URDF and piper_control PIPER_X limits, inset by 0.03 rad.
+PIPERX_JOINT_LOW = (-2.588, 0.03, -2.937, -1.54, -1.54, -2.849)
+PIPERX_JOINT_HIGH = (2.588, 3.11, -0.03, 1.54, 1.54, 2.849)
+PIPERX_GRIPPER_MAX_M = 0.10  # V2 100 mm gripper
+# Vertical tool at ~(0.28, 0.0, 0.16) m, fingers opening along base Y (yaw = +90 deg).
+PIPERX_HOME_JOINTS = (0.0, 1.46, -1.29, 1.49, 0.0, 0.0)
+PIPERX_TCP_M = 0.125  # link6 origin to finger pad centre (CAD fingertips at 0.140 m)
+PIPERX_TIP_OFFSET_M = 0.015  # pad centre to closed fingertips
+
+# Upstream PiPER limits kept for backwards compatibility with original notebooks.
 JOINT_LOW = (-2.5679, 0.05, -2.647, -1.695, -1.17, -1.695)
 JOINT_HIGH = (2.5679, 3.09, -0.05, 1.695, 1.17, 1.695)
-GRIPPER_MAX_M = 0.07  # full stroke
+GRIPPER_MAX_M = 0.07
+
+
+def find_can_port(serial: str = FOLLOWER_CAN_SERIAL, fallback: str = "can1") -> str:
+    """Resolve SocketCAN interface name by USB adapter serial; fall back if not found."""
+    net = Path("/sys/class/net")
+    if net.is_dir():
+        for iface in sorted(net.iterdir()):
+            type_file = iface / "type"
+            serial_file = iface / "device" / ".." / "serial"
+            if type_file.is_file() and type_file.read_text().strip() == "280" and serial_file.is_file():
+                if serial_file.read_text().strip() == serial:
+                    return iface.name
+    return fallback
+
+
+def load_calibration(path: Path = CALIB) -> dict:
+    return json.loads(Path(path).read_text())
 
 
 def joint_offsets(path: Path = CALIB) -> tuple[float, ...]:
-    """Corrections added to the reported joint angles (rad), from calibration.json.
-
-    The arm reports joint 3 a few degrees off the model's zero; calibrate.py
-    estimates the correction together with the camera transform. Zeros until
-    a calibration exists.
-    """
+    """Optional joint zero corrections (rad) from calibration file; zeros by default."""
     try:
-        data = json.loads(Path(path).read_text())
+        data = load_calibration(path)
     except FileNotFoundError:
         return (0.0,) * 6
     return tuple(float(v) for v in data.get("joint_offsets", (0.0,) * 6))
@@ -33,79 +59,74 @@ def joint_offsets(path: Path = CALIB) -> tuple[float, ...]:
 
 @dataclass(frozen=True)
 class ArmConfig:
-    """Arm settings. Start slow."""
+    """Arm connection and motion settings. Start slow."""
 
-    can_port: str = "can0"
+    can_port: str = ""  # empty -> auto-detect follower CAN port by USB serial
+    arm_type: str = "piper_x"  # "piper_x" or "piper"
+    gripper_type: str = "v2"  # "v2" (100 mm) or "v1" (70 mm)
     control_hz: float = 15.0
-    speed_percent: int = 10  # firmware speed; raise only after a clean run
+    speed_percent: int = 10  # firmware speed limit; raise only after a clean run
     gripper_effort_nm: float = 1.0
-    # Tool pointing straight down at (0.22, 0, 0.12): the skill runner demands a
-    # vertical tool from its first step, so home must already be one.
-    home_joints: tuple[float, ...] = (0.0, 1.40, -0.93, 0.0, 1.18, 0.0)
-    park_joints: tuple[float, ...] = (-2.2, 0.9, -0.6, 0.0, 0.3, 0.0)  # clears the camera view
-    # Folded rest: joints 1..3 go to the arm's own zeros (the mechanical stops),
-    # the wrist to these angles. Power is cut only there.
-    rest_wrist: tuple[float, float, float] = (0.0, 0.39, 0.0)
+    home_joints: tuple[float, ...] = PIPERX_HOME_JOINTS
+    park_joints: tuple[float, ...] = (-1.6, 1.1, -0.9, 1.2, 0.0, 0.0)
+    rest_wrist: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    def resolved_can_port(self) -> str:
+        return self.can_port or find_can_port()
 
 
 @dataclass(frozen=True)
 class SafetyLimits:
-    """Hard limits enforced in code, below the model."""
+    """Hard software limits enforced below the decider."""
 
-    table_z: float = 0.005  # no tool point below this
-    workspace_low: tuple[float, float, float] = (0.10, -0.35, 0.005)
-    workspace_high: tuple[float, float, float] = (0.50, 0.35, 0.40)
-    max_step_m: float = 0.010  # per control step at full speed
-    slow_step_m: float = 0.004  # per control step near an object
-    caution_m: float = 0.06  # distance that triggers the slow step
-    max_joint_step_rad: float = math.radians(8.0)  # catches IK branch flips (20+); mid-move tilt corrections reach 5
-    first_action_max_m: float = 0.08  # first command must be near the measured pose
-    max_deviation_m: float = 0.03  # command vs measurement before a protective stop
-    min_confidence: float = 0.10  # Jev confidence below this is not acted on
+    table_z: float = 0.001  # no tool-pad centre below this (FK-verified table Z ≈ +0.001 m)
+    workspace_low: tuple[float, float, float] = (0.10, -0.40, 0.005)
+    workspace_high: tuple[float, float, float] = (0.62, 0.40, 0.42)
+    max_step_m: float = 0.010  # per control step at cruise
+    slow_step_m: float = 0.004  # per control step near the table/object
+    caution_m: float = 0.06
+    max_joint_step_rad: float = math.radians(12.0)  # catches IK branch flips (40+ deg) while allowing high-Z elbow moves
+    first_action_max_m: float = 0.08
+    max_deviation_m: float = 0.035
+    min_confidence: float = 0.10
 
 
 @dataclass(frozen=True)
 class SceneConfig:
-    """Object names for the perception prompts, and grasp heights."""
+    """Object names, detection filters, and grasp/place heights (metres, base frame)."""
 
-    target: str = "red cube"
-    # Plain "tray": colour words mislead Grounding DINO on the brown crate in
-    # the lab ("blue tray" boxes the whole table), and it is the only tray.
+    target: str = "yellow"
     place_target: str = "tray"
-    # Largest plausible detection box (px at 1280x720): the cube is ~80 px, the
-    # crate ~700 px; anything larger is the table or the arm.
-    target_max_px: int = 200
-    place_max_px: int = 900
-    target_max_z: float = 0.06  # the target sits on the table: a sighting higher up is on the gripper
-    # Grasp planning on a mask (SAM 3): solid material stands at least `solid_rise`
-    # above the table; the grasp goes to the thickest part between these widths.
+    target_max_px: int = 380
+    place_max_px: int = 500
+    target_max_z: float = 0.25
     solid_rise: float = 0.010
     grasp_width_min: float = 0.015
-    grasp_width_max: float = 0.045
-    pad_depth: float = 0.025  # the tool point goes this far below the part's crest: the tips 4 cm under its top
-    # When the target is a part (a handle), phrases for the whole object, tried in
-    # order: the part's axis runs from the object's centre out to the part, and
-    # the whole object tells how far it can hang below the grasp once lifted.
+    grasp_width_max: float = 0.075
+    pad_depth: float = 0.025
     target_whole: tuple[str, ...] = ()
-    place_rim_z: float = 0.10  # the tray's rim when depth cannot measure it
-    # The lab's tray is a 10 cm deep crate: carry the cube above its rim (the
-    # cube hangs about grasp_z below the tool point) and release it 3 cm inside.
-    approach_z: float = 0.16
-    grasp_z: float = 0.025  # pads 2.5 cm up on the 29 mm cube, tips 1 cm clear of the table
-    place_z: float = 0.07
+    # Bench measurements anchored to real FK calibration (table surface Z ≈ +0.001 m):
+    # table = +0.001 m, tray floor = +0.006 m (+5 mm), tray rim = +0.023 m (+22 mm),
+    # upright milk carton (64x38x102 mm) midpoint = +0.052 m on table, +0.057 m in tray.
+    table_z: float = 0.001
+    place_floor_z: float = 0.006
+    place_rim_z: float = 0.023
+    approach_z: float = 0.17
+    grasp_z: float = 0.052
+    place_z: float = 0.057
+    grasp_yaw: float = math.pi / 2  # fingers open along base Y
+    # When set, use this fixed grasp Z (tuned for 102 mm milk cartons); None = adapt from depth.
+    fixed_grasp_z: float | None = 0.052
+    # When set, tray XY uses camera ray intersected with this known base Z plane
+    # (immune to D455 depth dropouts on the glossy green tray).
+    fixed_tray_z: float | None = 0.006
+    # Extra push (m) along horizontal camera ray when DINO box centre depth hits front face of object.
+    grasp_depth_push_m: float = 0.018
 
 
-# An object taken by its handle (runs 4 and 5: a trowel).
-# Grounding DINO boxes the whole object, SAM 3 segments the handle; the box is
-# larger than a cube's and a raised handle is taller than the cube filter allows.
 HANDLE_SCENE = dict(target="handle", target_whole=("tool", "object"), target_max_px=600,
-                    target_max_z=0.12, grasp_z=0.02)  # pads low on a round grip
-
-
-# The trowel with its geometry (run 6): SAM 3 masks the whole tool for the pose, and scores
-# "tool" higher than "trowel". The grasp comes from the STL, so the camera-only limits do not apply.
-TROWEL_SCENE = dict(target="tool", target_max_px=700, target_max_z=0.12, grasp_z=0.02)
-
-
-# The chrome pipe fitting (run 7): SAM 3 names it best as "metal object".
-FITTING_SCENE = dict(target="metal object", target_max_px=250, target_max_z=0.06, grasp_z=0.02)
+                    target_max_z=0.12, grasp_z=0.02, fixed_tray_z=None, grasp_depth_push_m=0.0)
+TROWEL_SCENE = dict(target="tool", target_max_px=700, target_max_z=0.12, grasp_z=0.02,
+                    fixed_tray_z=None, grasp_depth_push_m=0.0)
+FITTING_SCENE = dict(target="metal object", target_max_px=250, target_max_z=0.06, grasp_z=0.02,
+                     fixed_tray_z=None, grasp_depth_push_m=0.0)

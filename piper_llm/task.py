@@ -109,6 +109,11 @@ class PickPlace:
     pick: Vec | None = None  # where the gripper closed, to put the object back
     missed: int = 0  # grasps that left the gripper empty: it closed on nothing, or the part slipped out
     plan_problem: str = ""  # why the plan cannot be carried out; each reach check replaces its own
+    clear_z_override: float | None = None  # raised automatically for tall open-vocabulary objects
+
+    @property
+    def approach_z(self) -> float:
+        return max(self.scene.approach_z, self.clear_z_override or 0.0)
 
     @property
     def problem(self) -> str:
@@ -120,7 +125,7 @@ class PickPlace:
     @property
     def carry_z(self) -> float:
         rim = self.scene.place_rim_z if self.rim is None else self.rim
-        return max(self.scene.approach_z, rim + self.hang + self.clearance)
+        return max(self.approach_z, rim + self.hang + self.clearance)
 
     @property
     def release_z(self) -> float:
@@ -134,7 +139,7 @@ class PickPlace:
         self._see_tray(rgb, depth, pose)
         g = None if self.released else self.grasp
         tz = float(pose[2])
-        clear = tz > self.scene.approach_z - 0.015
+        clear = tz > self.approach_z - 0.015
         return {
             "tool_xyz": np.round(pose[:3], 3).tolist(),
             "target_xy": None if g is None else np.round(g[:2], 3).tolist(),
@@ -165,7 +170,19 @@ class PickPlace:
             return  # nothing, or higher than the target can be (on the gripper): keep the last clear plan
         self.grasp, self.grasp_yaw = plan
         if d.mask is None:  # a box detector already boxes the whole object; no other box is tighter
-            self.hang = max(0.02, box_reach(d, self.frame, self.grasp))
+            if self.scene.fixed_tray_z is not None:
+                self.hang = max(0.02, float(self.grasp[2]) - self.scene.table_z)
+                if self.scene.fixed_grasp_z is None:
+                    # Estimate object top height from top-centre pixel of box so tall objects (e.g. bottles) are cleared.
+                    tx, ty = d.centre[0], d.box[1]
+                    tray_dir = self.frame.ray_dir(tx, ty)
+                    denom = float(tray_dir[0]) if abs(tray_dir[0]) > 1e-4 else float(tray_dir[1])
+                    if abs(denom) > 1e-4:
+                        t_top = (self.grasp[0] - self.frame.pos[0]) / tray_dir[0] if abs(tray_dir[0]) > 1e-4 else (self.grasp[1] - self.frame.pos[1]) / tray_dir[1]
+                        top_z = float(self.frame.pos[2] + t_top * tray_dir[2])
+                        self.clear_z_override = float(np.clip(top_z + 0.055, self.scene.approach_z, 0.28))
+            else:
+                self.hang = max(0.02, box_reach(d, self.frame, self.grasp))
             self._check_reach()
             return
         whole = (whole_detection(self.detector, rgb, d, self.scene) if self.scene.target_whole else None) or d
@@ -198,20 +215,30 @@ class PickPlace:
         if self.tray is not None and np.linalg.norm(pose[:2] - self.tray[:2]) < 0.20:
             return  # the arm is over the tray and hides it: keep the last clear sighting
         t = self.detector.best(rgb, self.scene.place_target, max_px=self.scene.place_max_px)
-        p = None if t is None else self.frame.to_base(*t.centre, depth)
-        if p is None:
+        if t is None:
             return
-        self.tray = np.asarray(p, dtype=np.float64)
-        h = detection_points(t, depth, self.frame)[:, 2]
-        if h.size > 50:
-            self.rim = float(np.percentile(h, 98))
-            self.floor = float(np.clip(np.percentile(h, 5), 0.0, 0.03))
+        if self.scene.fixed_tray_z is not None:
+            p = self.frame.ray_to_z(*t.centre, self.scene.fixed_tray_z)
+            if p is None:
+                return
+            self.tray = np.asarray(p, dtype=np.float64)
+            self.rim = self.scene.place_rim_z
+            self.floor = self.scene.place_floor_z
+        else:
+            p = self.frame.to_base(*t.centre, depth)
+            if p is None:
+                return
+            self.tray = np.asarray(p, dtype=np.float64)
+            h = detection_points(t, depth, self.frame)[:, 2]
+            if h.size > 50:
+                self.rim = float(np.percentile(h, 98))
+                self.floor = float(np.clip(np.percentile(h, 5), 0.0, 0.03))
         if self.grasp is not None:
             self._check_reach()
 
     def _check_reach(self) -> None:
         z = self.carry_z
-        top = SafetyLimits().workspace_high[2]
+        top = self.runner.gov.limits.workspace_high[2] if self.runner is not None else SafetyLimits().workspace_high[2]
         self.plan_problem = ""
         if z > top + 1e-6:
             self.plan_problem = (f"the object can reach {100 * self.hang:.0f} cm below the grasp: clearing the "
@@ -220,7 +247,9 @@ class PickPlace:
             return
         if self.runner is None:
             return
-        seed = np.asarray(ArmConfig().home_joints, dtype=np.float64)
+        lo = np.asarray(getattr(self.runner.kin, "joint_low", JOINT_LOW), dtype=np.float64)
+        hi = np.asarray(getattr(self.runner.kin, "joint_high", JOINT_HIGH), dtype=np.float64)
+        seed = np.asarray(self.runner.arm.cfg.home_joints, dtype=np.float64)
         spots = [("over the grasp", self.grasp[:2], z)]
         if self.tray is not None:
             spots += [("over the tray", self.tray[:2], z), ("at the release", self.tray[:2], self.release_z)]
@@ -230,7 +259,7 @@ class PickPlace:
                 self.runner._lean = 0.0
                 spot = np.array([xy[0], xy[1], zz])
                 q, err = self.runner.solve(spot, self.runner.reachable_yaw(spot, self.grasp_yaw, seed), seed)
-                if err > 0.003 or np.any(q < JOINT_LOW) or np.any(q > JOINT_HIGH):
+                if err > 0.003 or np.any(q < lo) or np.any(q > hi):
                     self.plan_problem = f"the arm cannot reach {100 * zz:.0f} cm {name}"
                     return
         finally:
@@ -241,7 +270,7 @@ class PickPlace:
         yaw, z = self.grasp_yaw, float(pose[2])
         here = np.asarray(pose[:3], dtype=np.float64)
         if skill == "approach_target":
-            return (None if self.grasp is None else np.array([*self.grasp[:2], self.scene.approach_z])), yaw, 1.0
+            return (None if self.grasp is None else np.array([*self.grasp[:2], self.approach_z])), yaw, 1.0
         if skill == "descend_to_target":
             return (None if self.grasp is None else self.grasp.copy()), yaw, 1.0
         if skill == "close_gripper":
@@ -259,7 +288,7 @@ class PickPlace:
         if skill == "open_gripper":
             return here.copy(), yaw, 1.0
         if skill == "retreat":
-            return np.array([here[0], here[1], max(self.scene.approach_z, z)]), yaw, 1.0
+            return np.array([here[0], here[1], max(self.approach_z, z)]), yaw, 1.0
         return None, yaw, 1.0
 
     def after(self, skill: str, reached: bool, state: dict[str, Any], pose: Vec) -> None:

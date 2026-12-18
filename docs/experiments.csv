@@ -1,0 +1,14 @@
+run,category,prompt,model,target,status,steps,median_decision_s,total_s,api_calls,total_tokens,speed_percent
+20261217_203001_piperx,success_carton,把黄色饮料盒竖直放入绿色托盘。,gpt-6.2-sol,yellow,done,9,5.27,108.9,10,33164,10
+20261217_203223_piperx,success_carton,把黄色饮料盒竖直放入绿色托盘。,gpt-6.2-sol,yellow,done,9,5.58,86.2,10,34577,10
+20261217_204622_piperx,success_coke_can,把那瓶可口可乐放入绿色托盘,gpt-6.2-sol,red,done,9,9.04,108.1,10,24235,10
+20261217_205123_piperx,debug_iteration,把那瓶矿泉水抓进绿色盘子里,gpt-6.2-sol,blue,step_limit,25,3.96,126.1,26,28151,10
+20261217_205522_piperx,debug_iteration,把那瓶矿泉水抓进绿色盘子里,gpt-6.2-sol,none,no_matching_target,0,0.0,9.9,0,0,10
+20261217_210353_piperx,debug_iteration,把那瓶矿泉水抓进绿色盘子里,gpt-6.2-sol,water bottle,step_limit,25,3.74,145.0,26,28116,10
+20261217_210757_piperx,debug_iteration,把那瓶可口可乐放入绿色托盘，注意这是个空瓶,gpt-6.2-sol,coke can,interrupted,19,3.71,99.7,0,0,10
+20261217_211228_piperx,success_open_vocab_soda_can,把那瓶可口可乐抓进绿色盘子里,gpt-6.2-sol,soda can,done,9,12.67,162.0,10,45192,10
+20261217_212054_piperx,debug_iteration,把最左面那个蓝色的盒子抓紧绿色盘子里,gpt-6.2-sol,,interrupted,0,0.0,4.1,0,0,10
+20261217_212121_piperx,success_spatial_rightmost_blue,把最右面那个蓝色的盒子抓紧绿色盘子里,gpt-6.2-sol,blue,done,9,4.21,69.0,10,10460,10
+20261217_212315_piperx,intentional_error_missing_yellow,把最左面那个黄色的盒子抓紧绿色盘子里,gpt-6.2-sol,none,no_matching_target,0,0.0,12.0,0,0,10
+20261217_212343_piperx,intentional_error_wrong_side_blue,把最左面那个蓝色的盒子抓紧绿色盘子里,gpt-6.2-sol,blue,stopped_repeatedly,3,3.87,29.1,4,3817,10
+20261217_212449_piperx,intentional_error_wrong_side_blue,把最左面那个蓝色的盒子抓紧绿色盘子里,gpt-6.2-sol,blue box,stopped_repeatedly,8,4.04,59.7,9,9427,10

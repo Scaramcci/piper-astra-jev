@@ -1,37 +1,55 @@
-"""PiPER kinematics from the MuJoCo Menagerie model.
-
-The same model gives forward kinematics for the tool point and inverse
-kinematics for a target, so the skill layer can work in metres rather than
-joint angles.
-
-Check the joint zero and sign conventions against the real arm before the first
-torque-on run: read the joint angles in a known pose and compare.
-"""
+"""Forward and inverse kinematics for Piper-X (URDF) and upstream PiPER (MJCF)."""
 
 from __future__ import annotations
 
 import math
 import os
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 
+from piper_llm.config import (
+    JOINT_HIGH,
+    JOINT_LOW,
+    PIPERX_JOINT_HIGH,
+    PIPERX_JOINT_LOW,
+    PIPERX_TCP_M,
+    PIPERX_TIP_OFFSET_M,
+    ROOT,
+)
+
 Vec = npt.NDArray[np.float64]
-GRASP_OFFSET_M = 0.12  # link6 origin to between the finger pads (tips at 0.135)
-TIP_OFFSET_M = 0.015  # from the tool point to the closed finger tips, along the tool axis
+GRASP_OFFSET_M = 0.12  # upstream PiPER link6 -> finger pads
+TIP_OFFSET_M = 0.015  # finger pads -> closed fingertips
 R_DOWN = np.diag([-1.0, 1.0, -1.0])  # tool pointing straight down
-# PiPER model from MuJoCo Menagerie (MIT), vendored so the repo is self-contained.
 MJCF = Path(__file__).resolve().parent / "assets" / "agilex_piper" / "piper.xml"
+PIPERX_URDF = (
+    ROOT.parent
+    / "Teleop_Data_Collection"
+    / "third_party"
+    / "agilex-arm-gravity-compensation"
+    / "piper_x_description"
+    / "urdf"
+    / "piper_x_description.urdf"
+)
 
 
 def find_mjcf(explicit: str | None = None) -> Path:
     for candidate in (explicit, os.environ.get("PIPER_MJCF"), MJCF):
         if candidate and Path(candidate).expanduser().is_file():
             return Path(candidate).expanduser().resolve()
+    raise FileNotFoundError(f"PiPER MJCF not found at {MJCF}. Set PIPER_MJCF.")
+
+
+def find_piperx_urdf(explicit: str | None = None) -> Path:
+    for candidate in (explicit, os.environ.get("PIPERX_URDF"), PIPERX_URDF):
+        if candidate and Path(candidate).expanduser().is_file():
+            return Path(candidate).expanduser().resolve()
     raise FileNotFoundError(
-        f"PiPER MJCF not found at {MJCF}. Set PIPER_MJCF to another piper.xml.")
+        f"Piper-X URDF not found at {PIPERX_URDF}. Set PIPERX_URDF to piper_x_description.urdf."
+    )
 
 
 def _rz(a: float) -> np.ndarray:
@@ -45,13 +63,7 @@ def _ry(a: float) -> np.ndarray:
 
 
 def tool_rotation(target_xyz: Vec, yaw: float, tilt: float = 0.0, about_fingers: bool = False) -> np.ndarray:
-    """Tool pointing down with the given yaw, tilted by `tilt` (rad) about the
-    wrist's pitch axis: positive tilt points the tips away from the base.
-
-    With `about_fingers`, the tilt turns the tool about the line the fingers
-    close along instead, pointing the tips towards the yaw direction. The
-    fingers stay level, so a part held upright between them stays upright
-    however far the tool leans, and the grip can face any pair of flats."""
+    """Tool pointing down with the given yaw, optionally leaned outward by `tilt` (rad)."""
     if about_fingers:
         return _rz(yaw) @ _ry(-tilt) @ R_DOWN
     phi = math.atan2(float(target_xyz[1]), float(target_xyz[0]))
@@ -59,21 +71,45 @@ def tool_rotation(target_xyz: Vec, yaw: float, tilt: float = 0.0, about_fingers:
 
 
 class Kinematics:
-    """Tool-point forward and inverse kinematics."""
+    """Tool-point forward and inverse kinematics using MuJoCo."""
 
-    def __init__(self, mjcf: str | None = None) -> None:
+    def __init__(
+        self,
+        arm_type: str = "piper_x",
+        tcp_m: float | None = None,
+        tip_offset_m: float = PIPERX_TIP_OFFSET_M,
+        model_path: str | None = None,
+    ) -> None:
         import mujoco
 
         self._mj = mujoco
-        spec = mujoco.MjSpec.from_file(str(find_mjcf(mjcf)))
-        for key in list(spec.keys):
-            spec.delete(key)
-        self._compile(spec, GRASP_OFFSET_M)
+        self.arm_type = arm_type.lower()
+        self.tip_offset_m = float(tip_offset_m)
 
-    def _compile(self, spec, offset):
-        mujoco = self._mj
-        spec.body("link6").add_site(name="tool", pos=[0.0, 0.0, offset],
-                                    size=[0.005, 0, 0], group=4)
+        if self.arm_type == "piper_x":
+            self.tcp_m = float(PIPERX_TCP_M if tcp_m is None else tcp_m)
+            urdf_path = find_piperx_urdf(model_path)
+            root = ET.fromstring(urdf_path.read_bytes())
+            # Strip visual/collision DAE references: MuJoCo only needs the kinematic tree.
+            for link in root.findall("link"):
+                for node in list(link.findall("visual")) + list(link.findall("collision")):
+                    link.remove(node)
+            spec = mujoco.MjSpec.from_string(ET.tostring(root, encoding="unicode"))
+            self.joint_low = np.asarray(PIPERX_JOINT_LOW, dtype=np.float64)
+            self.joint_high = np.asarray(PIPERX_JOINT_HIGH, dtype=np.float64)
+            self.wrist_pitch_idx = 3  # J4 is wrist pitch on Piper-X
+        elif self.arm_type == "piper":
+            self.tcp_m = float(GRASP_OFFSET_M if tcp_m is None else tcp_m)
+            spec = mujoco.MjSpec.from_file(str(find_mjcf(model_path)))
+            for key in list(spec.keys):
+                spec.delete(key)
+            self.joint_low = np.asarray(JOINT_LOW, dtype=np.float64)
+            self.joint_high = np.asarray(JOINT_HIGH, dtype=np.float64)
+            self.wrist_pitch_idx = 4  # J5 is wrist pitch on PiPER
+        else:
+            raise ValueError(f"Unsupported arm_type: {arm_type!r} (expected 'piper_x' or 'piper')")
+
+        spec.body("link6").add_site(name="tool", pos=[0.0, 0.0, self.tcp_m], size=[0.005, 0, 0], group=4)
         self.model = spec.compile()
         self.data = mujoco.MjData(self.model)
         self.site = self.model.site("tool").id
@@ -90,20 +126,22 @@ class Kinematics:
         return np.array([pos[0], pos[1], pos[2], math.atan2(a[1, 0], a[0, 0])])
 
     def tool_point(self, q: Vec, along: float = 0.0) -> Vec:
-        """Base-frame position of a point on the tool axis, `along` metres past
-        the tool point. The closed finger tips are at TIP_OFFSET_M."""
+        """Base-frame position of a point on the tool axis, `along` m past the tool point."""
         self.data.qpos[self.qadr] = np.asarray(q, dtype=np.float64)
         self._mj.mj_kinematics(self.model, self.data)
         rot = self.data.site_xmat[self.site].reshape(3, 3)
         return np.asarray(self.data.site_xpos[self.site] + rot @ np.array([0.0, 0.0, along]))
 
-    def ik(self, target_xyz: Vec, yaw: float, seed: Vec, iters: int = 80,
-           tilt: float = 0.0, about_fingers: bool = False) -> tuple[Vec, float]:
-        """Joint angles for a tool target. Returns (q, position error in m).
-
-        `tilt` leans the tool away from the base about the wrist's pitch axis,
-        for targets the wrist cannot reach with a vertical tool.
-        """
+    def ik(
+        self,
+        target_xyz: Vec,
+        yaw: float,
+        seed: Vec,
+        iters: int = 80,
+        tilt: float = 0.0,
+        about_fingers: bool = False,
+    ) -> tuple[Vec, float]:
+        """Damped least-squares IK for a tool target. Returns (q, position error in m)."""
         mj = self._mj
         target = np.asarray(target_xyz, dtype=np.float64)
         rot = tool_rotation(target, yaw, tilt, about_fingers)
@@ -132,8 +170,10 @@ class Kinematics:
             dq = pinv @ (e_pos * min(1.0, 0.05 / max(err, 1e-9)))
             null = eye - pinv @ jp
             jrn = jr @ null
-            dq2 = jrn.T @ np.linalg.solve(jrn @ jrn.T + 5e-2 * np.eye(3),
-                                          e_rot * min(1.0, 0.1 / max(angle, 1e-9)) - jr @ dq)
+            dq2 = jrn.T @ np.linalg.solve(
+                jrn @ jrn.T + 5e-2 * np.eye(3),
+                e_rot * min(1.0, 0.1 / max(angle, 1e-9)) - jr @ dq,
+            )
             dq = dq + null @ dq2
             scale = float(np.max(np.abs(dq)))
             if scale > 0.15:

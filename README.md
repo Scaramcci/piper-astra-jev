@@ -1,14 +1,34 @@
-# piper-astra-jev
+# piper-astra-jev (Piper-X Clean Port)
 
-## Piper-X 复现实验
+干净的 **AgileX Piper-X + V2 100mm 夹爪 + 固定 RealSense D455 + 本地 Grounding DINO + 多模态大模型** 开放词汇实机抓放复现（基于原项目 `10d671e` 精简重构，不复位机械臂、不改写 J3 零点、退出时不掉使能）。
 
-[阶段总结](docs/PROGRESS.md) · [现场操作卡](docs/REAL_ROBOT_GUIDE.md) · [环境和验收](docs/EXECUTION_RECORD.md) · [代码导读](docs/LEARNING_GUIDE.md)
+📄 **完整实机实验数据、手眼标定与关键帧序列图见：[docs/PIPERX_EXPERIMENTS.md](docs/PIPERX_EXPERIMENTS.md)**（原始汇总表：[docs/experiments.csv](docs/experiments.csv)）
 
-在本机仓库根目录运行 `.venv/bin/python -I -m piper_llm.rua` 可离线复验 18 个规则决策模拟回合。用 `bash scripts/prelab.sh` 连同本地 GPU 检测和测试一起复验。两个入口均不访问付费 API，不连接硬件。
+## 快速开始（Piper-X 实机）
 
-**以下为上游 PiPER 资料。** 原始初始化可能复位机械臂和夹爪并改写零点，已默认拦截。Piper-X 请使用上面的操作卡。仓库自带的 calibration.json 属于原实验台。
+```bash
+cd ~/Project/实习项目/piper-astra-jev
 
-## Original PiPER experiments
+# 1. 只读体检（检查 CAN、关节、相机、DINO 检测与 IK 可达性，不动臂）
+.venv/bin/python -I check_setup.py
+
+# 2. 手眼标定（失能状态下指尖依次碰 6~8 个棋盘格交点，生成 calibration.local.json）
+.venv/bin/python -I calibrate.py --tip-mm 147 --tcp-mm 120
+
+# 3. Dry-run（跑真实模型决策与规划，不使能、不动臂）
+.venv/bin/python -I run_pick_place.py --prompt "把黄色饮料盒竖直放入绿色托盘。" --dry-run
+
+# 4. 低速实机抓放（支持开放词汇与空间指令，默认 speed=10%、自动录像与汇总）
+.venv/bin/python -I run_pick_place.py --prompt "把那瓶可口可乐抓进绿色盘子里"
+.venv/bin/python -I run_pick_place.py --prompt "把最右面那个蓝色的盒子抓进绿色盘子里"
+
+# 5. 重新汇总全部实机实验表与 6 格过程序列图
+.venv/bin/python -I summarize_runs.py
+```
+
+---
+
+## Original PiPER README
 
 Eight demo runs on a real AgileX PiPER arm, driven by large models.
 

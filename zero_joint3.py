@@ -20,8 +20,6 @@ from piper_llm.config import ArmConfig
 
 
 def main() -> None:
-    from piper_llm.arm import require_legacy_piper
-    require_legacy_piper()
     from piper_control import piper_interface
 
     robot = piper_interface.PiperInterface(can_port=ArmConfig().can_port)

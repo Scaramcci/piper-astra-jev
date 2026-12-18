@@ -1,8 +1,4 @@
-"""Two deciders: Jev (typed choice) and Astra (tool calls).
-
-Jev answers a typed question with probabilities and a confidence value. Astra is
-a general model: it sees the camera images and chooses a skill by name.
-"""
+"""Deciders: Astra (OpenAI / SharesAI Responses API) and Jev (OpenRouter)."""
 
 from __future__ import annotations
 
@@ -12,6 +8,7 @@ import json
 import os
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -29,6 +26,45 @@ def _png_b64(rgb: npt.NDArray[np.uint8], size: int = 512) -> str:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode()
+
+
+def _parse_responses_body(response: httpx.Response) -> dict[str, Any]:
+    """Accept either direct JSON or streamed SSE ending in `response.completed`."""
+    if not response.is_success:
+        raise RuntimeError(f"Astra HTTP {response.status_code}: {response.text[:200]}")
+    text = response.text.lstrip()
+    if text.startswith("{"):
+        result = response.json()
+    else:
+        result = None
+        for line in response.text.splitlines():
+            if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                continue
+            event = json.loads(line[5:])
+            etype = event.get("type")
+            if etype in {"error", "response.failed", "response.incomplete"}:
+                raise RuntimeError(f"Astra stream error: {etype}")
+            if etype == "response.completed":
+                result = event.get("response")
+    if not isinstance(result, dict) or result.get("status") != "completed" or result.get("error"):
+        raise RuntimeError(f"Incomplete Astra response: {result}")
+    return result
+
+
+def _extract_tool_args(result: dict[str, Any], tool_name: str) -> dict[str, Any]:
+    """Extract JSON arguments from either a function_call item or structured output_text."""
+    items = [i for i in result.get("output", []) if i.get("type") != "reasoning"]
+    for item in items:
+        if item.get("type") == "function_call" and item.get("name") == tool_name:
+            return json.loads(item["arguments"])
+    for item in items:
+        if item.get("type") == "message":
+            for part in item.get("content", []):
+                if part.get("type") == "refusal":
+                    raise RuntimeError(f"Astra refused: {part.get('refusal', '')}")
+                if part.get("type") == "output_text":
+                    return json.loads(part["text"])
+    raise ValueError(f"No valid {tool_name} output in Astra response: {items}")
 
 
 @dataclass
@@ -50,17 +86,21 @@ class Jev:
     seconds: float = 0.0
     cost: float = 0.0
 
-    def choose(self, state: dict[str, Any], skills: dict[str, str],
-               instructions: str) -> Decision:
+    def choose(self, state: dict[str, Any], skills: dict[str, str], instructions: str) -> Decision:
         body = {
             "model": self.model,
             "state": json.dumps(state, indent=1),
-            "questions": {"next_skill": {"type": "choice", "instructions": instructions,
-                                         "criteria": skills}},
+            "questions": {
+                "next_skill": {"type": "choice", "instructions": instructions, "criteria": skills}
+            },
         }
         t0 = time.time()
-        r = httpx.post(OPENROUTER_DECISIONS, json=body, timeout=60,
-                       headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"})
+        r = httpx.post(
+            OPENROUTER_DECISIONS,
+            json=body,
+            timeout=60,
+            headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
+        )
         r.raise_for_status()
         data = r.json()
         self.calls += 1
@@ -70,156 +110,171 @@ class Jev:
         return Decision(ans["choice"], ans.get("confidence"), raw=ans)
 
 
-def parse_response(response: httpx.Response) -> dict:
-    """Accept only a final Responses object, including streamed response.completed."""
-    if not response.is_success:
-        raise RuntimeError(f"Astra HTTP {response.status_code}")
-    if response.text.lstrip().startswith("{"):
-        result = response.json()
-    else:
-        result = None
-        for line in response.text.splitlines():
-            if not line.startswith("data:") or line[5:].strip() == "[DONE]":
-                continue
-            event = json.loads(line[5:])
-            if event.get("type") in {"error", "response.failed", "response.incomplete"}:
-                raise ValueError("Astra response failed or incomplete")
-            if event.get("type") == "response.completed":
-                if result is not None:
-                    raise ValueError("Multiple completed responses")
-                result = event.get("response")
-    if not isinstance(result, dict) or result.get("status") != "completed" or result.get("error"):
-        raise ValueError("No completed Astra response")
-    return result
-
-
-def parse_choice(result: dict, skills: dict, scene: bool) -> dict:
-    items = [i for i in result.get("output", []) if i.get("type") != "reasoning"]
-    if scene:
-        # SharesAI may include commentary alongside the single tool call.
-        if any(c.get("type") == "refusal" for i in items for c in i.get("content", [])):
-            raise ValueError("Refusal")
-        items = [i for i in items if i.get("type") != "message"]
-    if len(items) != 1:
-        raise ValueError("Expected exactly one output")
-    item = items[0]
-    if scene:
-        if item.get("type") != "function_call" or item.get("name") != "select_skill":
-            raise ValueError("Invalid tool")
-        data = json.loads(item["arguments"])
-        keys = {"skill", "note", "target", "layout"}
-    else:
-        if item.get("type") != "message" or len(item["content"]) != 1:
-            raise ValueError("Expected structured message")
-        part = item["content"][0]
-        if part.get("type") != "output_text":
-            raise ValueError("Missing output text")
-        data = json.loads(part["text"])
-        keys = {"skill", "note"}
-    if (not isinstance(data, dict) or set(data) != keys or
-            not all(isinstance(v, str) for v in data.values()) or data["skill"] not in skills):
-        raise ValueError("Invalid decision")
-    if scene and (data["target"] not in ("red", "yellow", "blue", "none")
-                  or data["layout"] not in LAYOUTS):
-        raise ValueError("Invalid target or layout")
-    return data
-
-
-LAYOUTS = ("RYB", "BYR", "RBY", "BRY", "YRB", "YBR", "unknown")
-
-
 @dataclass
 class Astra:
-    """Responses client. No implicit retries or fallbacks to another provider."""
+    """Multimodal Responses API decider (works with SharesAI proxy or OpenAI directly)."""
+
     model: str = "gpt-6-astra"
-    effort: str = ""
+    effort: str = "low"
+    endpoint: str = OPENAI_RESPONSES
+    key: str = field(default="", repr=False)
+    timeout: float = 150.0
+    stream: bool = True
+    retries: int = 2
     calls: int = 0
     seconds: float = 0.0
     history: list[str] = field(default_factory=list)
-    endpoint: str = OPENAI_RESPONSES
-    timeout: float = 60.0
-    key: str = field(default="", repr=False)
-    scene: bool = False
-    usage: dict = field(default_factory=dict)
+    usage: dict[str, Any] = field(default_factory=dict)
+    total_tokens: int = 0
 
     @classmethod
-    def from_env(cls, path=None):
-        from pathlib import Path
+    def from_env(cls, env_path: Path | None = None) -> "Astra":
         from dotenv import dotenv_values
-        from urllib.parse import urlsplit
 
-        values = {**dotenv_values(path or Path(__file__).resolve().parents[1] / ".env"), **os.environ}
-        base = (values.get("ASTRA_BASE_URL") or "").rstrip("/")
-        url = urlsplit(base)
-        if (url.scheme != "https" or not url.hostname or url.username or url.password
-                or url.query or url.fragment):
-            raise ValueError("Invalid ASTRA_BASE_URL")
-        key = values.get("ASTRA_API_KEY")
-        model = (values.get("ASTRA_MODEL") or "").strip()
-        names = json.loads(model) if model.startswith("[") else [model]
-        idx = int(values.get("ASTRA_MODEL_INDEX", "0"))
-        timeout = float(values.get("ASTRA_TIMEOUT", "150"))
-        if (not key or not 0 < timeout <= 600 or not isinstance(names, list)
-                or not 0 <= idx < len(names) or not isinstance(names[idx], str)
-                or not names[idx].strip()):
-            raise ValueError("Check ASTRA_API_KEY, ASTRA_MODEL, ASTRA_MODEL_INDEX and ASTRA_TIMEOUT")
-        endpoint = base if base.endswith("/responses") else base + "/responses"
-        return cls(model=names[idx].strip(), endpoint=endpoint, key=key, timeout=timeout,
-                   effort=values.get("ASTRA_EFFORT", "low"), scene=True)
+        path = env_path or Path(__file__).resolve().parents[1] / ".env"
+        values = {**(dotenv_values(path) if path.is_file() else {}), **os.environ}
 
-    def choose(self, state: dict[str, Any], skills: dict[str, str], instructions: str,
-               images: dict[str, npt.NDArray[np.uint8]]) -> Decision:
-        props = {"skill": {"type": "string", "enum": list(skills)}, "note": {"type": "string"}}
-        if self.scene:
-            props.update(target={"type": "string", "enum": ["red", "yellow", "blue", "none"]},
-                         layout={"type": "string", "enum": list(LAYOUTS)})
-            instructions += (
-                "\nReport the initial left-to-right carton order as three initials R/Y/B "
-                "(unknown if unclear). Use target=none and stop if missing, ambiguous or unsafe. "
-                "Select one next skill. Keep the target fixed during the task. "
-                "The initial scene is before any steps. Use the updated state for later steps. "
-                "Give a short note.")
-        schema = {"type": "object", "additionalProperties": False,
-                  "properties": props, "required": list(props)}
-        text = instructions + "\n" + json.dumps({"skills": skills, "state": state,
-                "history": self.history[-6:]}, ensure_ascii=False)
-        content = [{"type": "input_text", "text": text}]
-        for name, rgb in images.items():
-            content.extend([{"type": "input_text", "text": name},
-                            {"type": "input_image", "image_url": "data:image/png;base64," + _png_b64(rgb)}])
-        body = {"model": self.model, "store": False, "stream": self.scene,
-                "input": [{"role": "user", "content": content}]}
-        if self.scene:
-            body.update(tools=[{"type": "function", "name": "select_skill",
-                                "parameters": schema, "strict": True}],
-                        tool_choice="required", parallel_tool_calls=False)
+        key = (values.get("ASTRA_API_KEY") or values.get("OPENAI_API_KEY") or "").strip()
+        if not key:
+            raise ValueError("Missing ASTRA_API_KEY (or OPENAI_API_KEY) in .env / environment.")
+
+        base = (values.get("ASTRA_BASE_URL") or "").strip().rstrip("/")
+        if base:
+            endpoint = base if base.endswith("/responses") else base + "/responses"
+            stream = True
         else:
-            body["text"] = {"format": {"type": "json_schema", "name": "decision",
-                                       "schema": schema, "strict": True}}
+            endpoint = OPENAI_RESPONSES
+            stream = False
+
+        raw_model = (values.get("ASTRA_MODEL") or "gpt-6-astra").strip()
+        if raw_model.startswith("["):
+            names = json.loads(raw_model)
+            idx = int(values.get("ASTRA_MODEL_INDEX", "0"))
+            model = str(names[idx]).strip()
+        else:
+            model = raw_model
+
+        effort = (values.get("ASTRA_EFFORT") or "low").strip()
+        timeout = float(values.get("ASTRA_TIMEOUT") or "150")
+        return cls(model=model, effort=effort, endpoint=endpoint, key=key, timeout=timeout, stream=stream)
+
+    def _call_tool(
+        self,
+        tool_name: str,
+        schema: dict[str, Any],
+        text: str,
+        images: dict[str, npt.NDArray[np.uint8]],
+    ) -> dict[str, Any]:
+        content: list[dict[str, Any]] = [{"type": "input_text", "text": text}]
+        for name, rgb in images.items():
+            content.append({"type": "input_text", "text": name})
+            content.append({"type": "input_image", "image_url": "data:image/png;base64," + _png_b64(rgb)})
+
+        body: dict[str, Any] = {
+            "model": self.model,
+            "store": False,
+            "stream": self.stream,
+            "input": [{"role": "user", "content": content}],
+        }
+        if self.stream:
+            body.update(
+                tools=[{"type": "function", "name": tool_name, "parameters": schema, "strict": True}],
+                tool_choice="required",
+                parallel_tool_calls=False,
+            )
+        else:
+            body["text"] = {"format": {"type": "json_schema", "name": tool_name, "schema": schema, "strict": True}}
         if self.effort:
             body["reasoning"] = {"effort": self.effort}
+
         key = self.key or os.environ["OPENAI_API_KEY"]
-        start = time.monotonic()
-        self.calls += 1
-        self.usage = {}
-        try:
-            response = httpx.post(self.endpoint, json=body, timeout=self.timeout, follow_redirects=False,
-                                  headers={"Authorization": f"Bearer {key}"})
-            result = parse_response(response)
-            self.usage = result.get("usage") or {}
-            parsed = parse_choice(result, skills, self.scene)
-        except httpx.TimeoutException:
-            raise RuntimeError("Astra timeout") from None
-        except httpx.HTTPError:
-            raise RuntimeError("Astra connection failed") from None
-        except json.JSONDecodeError:
-            raise ValueError("Invalid JSON in Astra response") from None
-        except (AttributeError, TypeError, KeyError):
-            raise ValueError("Malformed or incomplete Astra decision") from None
-        finally:
-            self.seconds += time.monotonic() - start
-        self.history.append(parsed["skill"])
-        return Decision(parsed["skill"], note=parsed["note"], raw=parsed)
+        last_exc: Exception | None = None
+        for attempt in range(self.retries + 1):
+            t0 = time.monotonic()
+            self.calls += 1
+            self.usage = {}
+            try:
+                resp = httpx.post(
+                    self.endpoint,
+                    json=body,
+                    timeout=self.timeout,
+                    headers={"Authorization": f"Bearer {key}"},
+                )
+                if resp.status_code >= 500 and attempt < self.retries:
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                result = _parse_responses_body(resp)
+                self.usage = result.get("usage") or {}
+                self.total_tokens += int(self.usage.get("total_tokens") or 0)
+                return _extract_tool_args(result, tool_name)
+            except (httpx.TimeoutException, httpx.HTTPError, ValueError, RuntimeError) as exc:
+                last_exc = exc
+                if attempt < self.retries:
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                raise
+            finally:
+                self.seconds += time.monotonic() - t0
+        raise RuntimeError(f"Astra request failed: {last_exc}")
+
+    def select_target(
+        self,
+        prompt: str,
+        candidates: list[str],
+        rgb: npt.NDArray[np.uint8],
+    ) -> tuple[str, str]:
+        """Ask the VLM to identify the target object from the image (supports open-vocabulary objects)."""
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "target": {"type": "string"},
+                "note": {"type": "string"},
+            },
+            "required": ["target", "note"],
+        }
+        text = (
+            f"User request: {prompt}\n"
+            "Look at the tabletop image and identify the single requested target object.\n"
+            f"- If the requested object is one of the colored milk cartons {candidates}, "
+            f"return its exact color name from {candidates}.\n"
+            "- If the requested object is ANY OTHER visible object (e.g. a water bottle, cup, pen, box, snack), "
+            "return a concise 1-2 word lowercase English phrase suitable for an object detector "
+            "(e.g. 'water bottle', 'cup', 'pen').\n"
+            "- Return 'none' ONLY if the requested object is not visible in the image at all.\n"
+            "Give a short note."
+        )
+        data = self._call_tool("select_target", schema, text, {"scene": rgb})
+        return str(data["target"]).strip().lower(), str(data["note"])
+
+    def choose(
+        self,
+        state: dict[str, Any],
+        skills: dict[str, str],
+        instructions: str,
+        images: dict[str, npt.NDArray[np.uint8]],
+    ) -> Decision:
+        """Choose the next skill from `skills` given current robot state and camera images."""
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "skill": {"type": "string", "enum": list(skills)},
+                "note": {"type": "string"},
+            },
+            "required": ["skill", "note"],
+        }
+        text = (
+            instructions
+            + "\nChoose exactly one skill from `skills`. Return a short note.\n"
+            + json.dumps({"skills": skills, "state": state, "history": self.history[-6:]}, ensure_ascii=False)
+        )
+        data = self._call_tool("select_skill", schema, text, images)
+        skill = str(data["skill"])
+        if skill not in skills:
+            raise ValueError(f"Astra returned unknown skill {skill!r}")
+        self.history.append(skill)
+        return Decision(skill=skill, note=str(data.get("note", "")), raw=data)
 
 
 def median_ms(values: list[float]) -> float:
