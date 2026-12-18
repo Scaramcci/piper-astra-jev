@@ -2,9 +2,9 @@
 
 ## Piper-X 复现实验
 
-[项目计划](docs/PROJECT_PLAN.md) · [现场操作卡](docs/REAL_ROBOT_GUIDE.md) · [环境和验收](docs/EXECUTION_RECORD.md) · [代码导读](docs/LEARNING_GUIDE.md)
+[阶段总结](docs/PROGRESS.md) · [现场操作卡](docs/REAL_ROBOT_GUIDE.md) · [环境和验收](docs/EXECUTION_RECORD.md) · [代码导读](docs/LEARNING_GUIDE.md)
 
-在本机仓库根目录运行 `.venv/bin/python -I -m piper_llm.rua` 可离线复验 18 个模拟回合。用 `bash scripts/prelab.sh` 连同本地 GPU 检测和测试一起复验。两个入口均不访问付费 API，不连接硬件。
+在本机仓库根目录运行 `.venv/bin/python -I -m piper_llm.rua` 可离线复验 18 个规则决策模拟回合。用 `bash scripts/prelab.sh` 连同本地 GPU 检测和测试一起复验。两个入口均不访问付费 API，不连接硬件。
 
 **以下为上游 PiPER 资料。** 原始初始化可能复位机械臂和夹爪并改写零点，已默认拦截。Piper-X 请使用上面的操作卡。仓库自带的 calibration.json 属于原实验台。
 
